@@ -6,7 +6,7 @@ ResQGrid is the backend for an emergency incident reporting platform. Citizens a
 
 The API is built with FastAPI and PostgreSQL. A Flutter mobile client is planned; this repository contains only the backend. The project is also a hands-on exercise in production-style backend engineering: security, testing, CI, observability and capacity planning.
 
-> **Status:** authentication, role-based access control, incident reporting and photo upload are implemented and covered by about 300 automated tests that run against a real PostgreSQL database in CI. Structured logs, health checks, Prometheus metrics, a Grafana dashboard and alert rules are in place. A **demo** runs on Render's free tier (see [Deployment](#deployment)); it is not production-ready. See [Known limitations](#known-limitations) and [Roadmap](#roadmap).
+> **Status:** authentication, role-based access control, incident reporting and photo upload are implemented and covered by about 390 automated tests that run against a real PostgreSQL database in CI. Structured logs, health checks, Prometheus metrics, a Grafana dashboard and alert rules are in place. A **demo** runs on Render's free tier (see [Deployment](#deployment)); it is not production-ready. See [Known limitations](#known-limitations) and [Roadmap](#roadmap).
 
 ## Contents
 
@@ -200,18 +200,26 @@ All paths are under `/api/v1` unless shown. "Any user" means any authenticated a
 | POST | `/auth/staff/change-password` | Staff | Change password. Required for new accounts |
 | POST | `/auth/refresh` | Public (refresh token) | Rotate a refresh token and get a new access token |
 | POST | `/auth/logout` | Public (refresh token) | Revoke a session. Always succeeds |
-| GET | `/me` | Any user | The caller's profile |
+| GET | `/me` | Any user | The caller's profile, including an official's assigned district and tehsil |
 | GET | `/incidents/options` | Public | Categories, severity levels, damage situations, districts |
 | GET | `/incidents/options/tehsils` | Public | Tehsils for a district |
 | POST | `/incidents` | Any user | Create a `DRAFT` incident. Officials may only report inside their jurisdiction |
 | POST | `/incidents/{id}/photos` | Reporter | Upload 3 to 10 photos and submit the incident |
+| GET | `/incidents/{id}/photos` | Role-dependent | List an incident's photos. Same access as the incident |
+| GET | `/incidents/{id}/photos/{photo_id}/image` | Role-dependent | The photo itself. Same access as the incident; sent with `Cache-Control: private` |
 | GET | `/incidents/my` | Any user | The caller's own incidents (paginated) |
 | GET | `/incidents/assigned` | Official | Submitted incidents in the official's district and tehsil |
 | GET | `/incidents/{id}` | Role-dependent | Citizens: own. Officials: own jurisdiction. Admins: all |
+| POST | `/incidents/{id}/status` | Official, Admin, Super admin | Move a submitted incident to its next status, with an optional note |
+| POST | `/incidents/{id}/notes` | Official, Admin, Super admin | Add an internal note |
+| GET | `/incidents/{id}/updates` | Official, Admin, Super admin | The staff timeline of notes and status changes. Citizens never see it |
 | GET | `/admin/check-access` | Admin, Super admin | Confirms admin access |
 | POST | `/admin/admins` | Super admin | Create an admin |
 | POST | `/admin/officials` | Admin, Super admin | Create an official |
 | GET | `/admin/incidents` | Admin, Super admin | Filter by district, tehsil, category, status and date; paginated |
+| GET | `/admin/accounts` | Admin, Super admin | List staff accounts (admins see officials, super admins see all staff); filter by role, active state or text |
+| PATCH | `/admin/accounts/{id}/active` | Admin, Super admin | Deactivate or reactivate an account. Deactivating ends all of its sessions |
+| POST | `/admin/accounts/{id}/reset-password` | Admin, Super admin | Set a temporary password; the person must change it at next sign-in |
 
 The authoritative reference is the generated schema at `/docs`, `/redoc` and `/openapi.json`.
 
@@ -221,8 +229,10 @@ The authoritative reference is the generated schema at `/docs`, `/redoc` and `/o
 |---|---|
 | `CITIZEN` | Log in with OTP, report incidents, view own incidents |
 | `OFFICIAL` | Staff login, report inside their jurisdiction, view submitted incidents in their jurisdiction |
-| `ADMIN` | Everything an official can, create officials, list and filter all incidents |
-| `SUPER_ADMIN` | Everything an admin can, create admins |
+| `ADMIN` | Everything an official can, create officials, list and filter all incidents, work any incident, deactivate or reset officials |
+| `SUPER_ADMIN` | Everything an admin can, create admins, deactivate or reset admins |
+
+Nobody can deactivate or reset their own account, a peer, or someone above them. A super admin cannot be managed through the API.
 
 Roles are defined once in `app/core/roles.py`. An unknown role name passed to `require_roles` fails at startup instead of silently denying access.
 
@@ -237,7 +247,19 @@ POST /incidents          POST /incidents/{id}/photos
 - A `DRAFT` is visible to its author and to admins. Other officials and citizens cannot see it.
 - Photo upload and the status change happen in one database transaction. If any photo is rejected, no files are kept and the incident stays a draft.
 - Drafts that are never completed can be removed with `python -m scripts.purge_stale_drafts`.
-- Further statuses (verification, assignment, resolution) are not implemented yet.
+
+After the photos arrive, staff work the incident through four more statuses. Each change is recorded with who made it and an optional note.
+
+```
+REPORTED --> ACKNOWLEDGED --> IN_PROGRESS --> RESOLVED
+                  |                ^             |
+                  +--> RESOLVED    +-------------+   (reopen)
+```
+
+- Officials can change status only for incidents in their own district and tehsil. Admins can change any.
+- An invalid jump (for example `REPORTED` straight to `RESOLVED`) is refused with 409, and nothing is recorded.
+- The status change locks the incident row, so two people acting at the same moment cannot both move it from the same status.
+- Notes are internal. Citizens see only the current status, never notes or the timeline.
 
 ## Rate limiting
 
@@ -485,9 +507,8 @@ A real production setup needs the items under [Roadmap](#roadmap): an SMS provid
 ## Known limitations
 
 - **Photo GPS is client-supplied.** EXIF coordinates can be forged, so the 100 m check catches honest mistakes, not deliberate fraud.
-- **Photos are stored on local disk** and there is no download endpoint yet. Use object storage before running more than one instance. On the Render free tier they are lost on every restart.
+- **Photos are stored on local disk.** Use object storage before running more than one instance. On the Render free tier they are lost on every restart.
 - **No audit log yet.** Admin access to reporter phone numbers is not recorded.
-- **No status workflow beyond `DRAFT` to `REPORTED`.**
 - **A lost refresh response looks like token reuse.** If the server rotates a token but the client never receives the reply, the retry revokes the session family and the user must sign in again.
 - **Naive timestamps** (no timezone) in `incident_datetime` are accepted but cannot be checked against the clock.
 - **No request body size limit in the app.** Set one at the reverse proxy.
@@ -516,6 +537,7 @@ Newest first. Add a line for every merged feature or fix.
 
 | Date | Change |
 |---|---|
+| 2026-11 | Staff workflow: photo list and image endpoints, incident status changes with notes and history (migration `a1d4e8c27b53`), account management (list, deactivate, reset password), and the assigned district and tehsil in `/me` and the staff login response |
 | 2026-11 | Round 2 of load testing: a limit on concurrent requests (`MAX_CONCURRENT_REQUESTS`) with a wait queue and a 503 when overloaded, plus the `http_requests_waiting` and `http_requests_shed_total` metrics |
 | 2026-11 | Round 1 of load testing: list indexes on `incidents` (`created_at, id` and `lower(district), lower(tehsil), created_at, id`), built concurrently by migration `f3a9c2d4b6e1`; the last healthy level rose from 150 to 250 simulated users |
 | 2026-11 | Load-testing tooling: Locust scenarios, stepped stress shape, seeding script, slow-query digest and a Round 0 baseline |

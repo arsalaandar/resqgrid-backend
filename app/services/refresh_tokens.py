@@ -53,6 +53,11 @@ def _revoke_all_user_sessions(db: Session, user_id: int, now: datetime) -> None:
     )
 
 
+def revoke_all_user_sessions(db: Session, user_id: int) -> None:
+    """Revoke every active refresh session a user holds. The caller commits."""
+    _revoke_all_user_sessions(db, user_id, datetime.now(UTC))
+
+
 def create_refresh_session(db: Session, user: User) -> tuple[str, datetime]:
     """Create a refresh-token session for a successfully authenticated user."""
     now = datetime.now(UTC)

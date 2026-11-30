@@ -13,6 +13,7 @@ from app.api.routes.health import router as health_router
 from app.api.routes.incident_photos import (
     router as incident_photos_router,
 )
+from app.api.routes.incident_updates import router as incident_updates_router
 from app.api.routes.incidents import router as incidents_router
 from app.api.routes.me import router as me_router
 from app.api.routes.metrics import router as metrics_router
@@ -104,6 +105,7 @@ app.include_router(me_router)
 app.include_router(admin_router)
 app.include_router(incidents_router)
 app.include_router(incident_photos_router)
+app.include_router(incident_updates_router)
 app.include_router(staff_auth_router)
 app.include_router(token_router)
 app.include_router(health_router)

@@ -1,4 +1,5 @@
 import re
+from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -79,3 +80,29 @@ class ManagedAccountResponse(BaseModel):
     created_by_id: int | None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class AccountListItem(ManagedAccountResponse):
+    created_at: datetime
+    # False for the caller's own account and for roles the caller may not manage,
+    # so a client can hide the buttons instead of showing ones that always fail.
+    can_manage: bool
+
+
+class AccountListResponse(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[AccountListItem]
+
+
+class AccountActiveUpdate(BaseModel):
+    is_active: bool
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class PasswordResetRequest(BaseModel):
+    temporary_password: str = Field(min_length=12, max_length=1024)
+
+    model_config = ConfigDict(extra="forbid")

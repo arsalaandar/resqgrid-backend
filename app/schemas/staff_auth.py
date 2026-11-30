@@ -18,4 +18,6 @@ class StaffLoginResponse(BaseModel):
     role: str
     designation: str | None = None
     department: str | None = None
+    assigned_district: str | None = None
+    assigned_tehsil: str | None = None
     must_change_password: bool

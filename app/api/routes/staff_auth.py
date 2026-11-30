@@ -96,6 +96,8 @@ def staff_login(
         role=account.role.upper(),
         designation=account.designation,
         department=account.department,
+        assigned_district=account.assigned_district,
+        assigned_tehsil=account.assigned_tehsil,
         must_change_password=account.must_change_password,
     )
 

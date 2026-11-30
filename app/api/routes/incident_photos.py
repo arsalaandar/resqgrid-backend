@@ -1,10 +1,18 @@
-from fastapi import APIRouter, Depends, File, UploadFile, status
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.core.config import settings
 from app.db.dependencies import get_db
+from app.models.incident_photo import IncidentPhoto
 from app.models.user import User
+from app.services.incident_access import get_visible_incident
 from app.services.incident_photo import upload_incident_photos
 
 router = APIRouter(
@@ -21,6 +29,10 @@ class IncidentPhotoResponse(BaseModel):
     size_bytes: int
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class IncidentPhotoDetail(IncidentPhotoResponse):
+    created_at: datetime
 
 
 class IncidentPhotoUploadResponse(BaseModel):
@@ -53,4 +65,69 @@ def upload_photos(
         incident_id=incident_id,
         uploaded_count=len(photos),
         photos=photos,
+    )
+
+
+@router.get(
+    "/{incident_id}/photos",
+    response_model=list[IncidentPhotoDetail],
+)
+def list_photos(
+    incident_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List an incident's photos. Visible to whoever may see the incident."""
+    get_visible_incident(db, current_user, incident_id)
+
+    return db.scalars(
+        select(IncidentPhoto)
+        .where(IncidentPhoto.incident_id == incident_id)
+        .order_by(IncidentPhoto.id)
+    ).all()
+
+
+@router.get("/{incident_id}/photos/{photo_id}/image")
+def get_photo_image(
+    incident_id: int,
+    photo_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Send one photo's bytes, after the same access check as the incident."""
+    get_visible_incident(db, current_user, incident_id)
+
+    photo = db.scalar(
+        select(IncidentPhoto).where(
+            IncidentPhoto.id == photo_id,
+            IncidentPhoto.incident_id == incident_id,
+        )
+    )
+
+    if photo is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Photo not found.",
+        )
+
+    # storage_key is a server-generated random name, but resolve the path and
+    # confirm it stays inside the storage folder anyway.
+    storage_dir = Path(settings.INCIDENT_PHOTO_STORAGE_DIR).resolve()
+    path = (storage_dir / photo.storage_key).resolve()
+
+    if storage_dir not in path.parents or not path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Photo not found.",
+        )
+
+    return FileResponse(
+        path,
+        media_type=photo.content_type,
+        headers={
+            # Evidence photos are private: allow the browser to reuse one for a
+            # few minutes but never let a shared cache keep it.
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
     )

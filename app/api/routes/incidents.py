@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
@@ -9,26 +9,18 @@ from app.core.incident_options import (
     INCIDENT_CATEGORIES,
     INCIDENT_SEVERITY_LEVELS,
 )
-from app.core.roles import ADMIN_ROLES, Role
+from app.core.roles import Role
 from app.db.dependencies import get_db
 from app.models.incident import Incident
 from app.models.user import User
 from app.schemas.incident import IncidentCreate, IncidentResponse
 from app.services.incident import create_incident
+from app.services.incident_access import get_visible_incident, official_visibility
 
 router = APIRouter(
     prefix="/api/v1/incidents",
     tags=["Incidents"],
 )
-
-
-def _visible_to_official(user: User):
-    """Officials see submitted incidents, plus any draft they wrote themselves.
-
-    A DRAFT has no photos and has not been reported yet, so another person's
-    draft is not something a field official should see or act on.
-    """
-    return or_(Incident.status != "DRAFT", Incident.reporter_id == user.id)
 
 
 @router.post(
@@ -107,7 +99,7 @@ def get_assigned_incidents(
         .where(
             func.lower(Incident.district) == current_user.assigned_district.casefold(),
             func.lower(Incident.tehsil) == current_user.assigned_tehsil.casefold(),
-            _visible_to_official(current_user),
+            official_visibility(current_user),
         )
         .order_by(
             Incident.created_at.desc(),
@@ -158,38 +150,4 @@ def get_incident(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    role = current_user.role.upper()
-
-    statement = select(Incident).where(Incident.id == incident_id)
-
-    if role == Role.CITIZEN:
-        statement = statement.where(Incident.reporter_id == current_user.id)
-
-    elif role == Role.OFFICIAL:
-        if not current_user.assigned_district or not current_user.assigned_tehsil:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Your account has no assigned jurisdiction.",
-            )
-
-        statement = statement.where(
-            func.lower(Incident.district) == current_user.assigned_district.casefold(),
-            func.lower(Incident.tehsil) == current_user.assigned_tehsil.casefold(),
-            _visible_to_official(current_user),
-        )
-
-    elif role not in ADMIN_ROLES:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have permission to view this incident.",
-        )
-
-    incident = db.scalar(statement)
-
-    if incident is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Incident not found.",
-        )
-
-    return incident
+    return get_visible_incident(db, current_user, incident_id)

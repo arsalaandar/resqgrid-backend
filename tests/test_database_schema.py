@@ -10,6 +10,7 @@ def test_required_tables_exist(test_engine):
         "otp_challenges",
         "incidents",
         "incident_photos",
+        "incident_updates",
         "alembic_version",
     }
 

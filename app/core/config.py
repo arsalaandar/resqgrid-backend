@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     OTP_HMAC_SECRET: str = Field(min_length=32)
     OTP_TTL_SECONDS: int = 300
     OTP_MAX_ATTEMPTS: int = 5
+    FAST2SMS_API_KEY: SecretStr | None = None
     # Per-phone send limits, enforced in the OTP service (not just per IP).
     OTP_RESEND_COOLDOWN_SECONDS: int = 60
     OTP_MAX_REQUESTS_PER_HOUR: int = 5
@@ -84,6 +85,8 @@ class Settings(BaseSettings):
                 "DB_MAX_OVERFLOW, or requests can wait for each other's "
                 "database connections."
             )
+        if self.OTP_PROVIDER == "fast2sms" and not self.FAST2SMS_API_KEY:
+            raise ValueError("FAST2SMS_API_KEY is required for the fast2sms provider.")
 
         if self.APP_ENV in ("staging", "production"):
             if self.OTP_PROVIDER == "console":

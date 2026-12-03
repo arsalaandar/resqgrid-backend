@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -14,7 +14,7 @@ from app.db.dependencies import get_db
 from app.models.incident import Incident
 from app.models.user import User
 from app.schemas.incident import IncidentCreate, IncidentResponse
-from app.services.incident import create_incident
+from app.services.incident import create_incident, create_incident_once
 from app.services.incident_access import get_visible_incident, official_visibility
 
 router = APIRouter(
@@ -30,6 +30,14 @@ router = APIRouter(
 )
 def report_incident(
     payload: IncidentCreate,
+    response: Response,
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+        min_length=8,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    ),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -49,11 +57,23 @@ def report_incident(
                 detail="You can only report incidents within your assigned"
                 "district and tehsil.",
             )
-    incident = create_incident(
+
+    if idempotency_key is None:
+        return create_incident(
+            db=db,
+            reporter_id=current_user.id,
+            payload=payload,
+        )
+
+    incident, created = create_incident_once(
         db=db,
         reporter_id=current_user.id,
         payload=payload,
+        idempotency_key=idempotency_key,
     )
+    if not created:
+        # A retry of a request that already succeeded.
+        response.status_code = status.HTTP_200_OK
     return incident
 
 

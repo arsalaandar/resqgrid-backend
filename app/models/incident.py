@@ -9,6 +9,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -88,11 +89,19 @@ class Incident(Base):
         default=dict,
     )
 
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    idempotency_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     __table_args__ = (
         Index(
             "ix_incidents_status_created_at",
             "status",
             "created_at",
+        ),
+        # NULL keys never clash, so reports without a key are unaffected.
+        UniqueConstraint(
+            "reporter_id",
+            "idempotency_key",
+            name="uq_incidents_reporter_idempotency_key",
         ),
     )
 

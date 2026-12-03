@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     INCIDENT_PHOTO_MIN_COUNT: int = 3
     INCIDENT_PHOTO_MAX_COUNT: int = 10
     INCIDENT_PHOTO_MAX_DISTANCE_METERS: float = 100.0
+    VOICE_NOTE_STORAGE_DIR: str = "storage/voice_notes"
+    VOICE_NOTE_MAX_SIZE_BYTES: int = 5 * 1024 * 1024
 
     model_config = SettingsConfigDict(
         env_file=".env",

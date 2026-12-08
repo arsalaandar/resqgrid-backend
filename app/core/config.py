@@ -59,6 +59,15 @@ class Settings(BaseSettings):
     INCIDENT_PHOTO_MIN_COUNT: int = 3
     INCIDENT_PHOTO_MAX_COUNT: int = 10
     INCIDENT_PHOTO_MAX_DISTANCE_METERS: float = 100.0
+    # Photos must come from the in-app camera, with capture details sent by it.
+    # Turn this on only to accept gallery photos that carry EXIF GPS.
+    INCIDENT_PHOTO_ALLOW_EXIF_UPLOAD: bool = False
+    # Worst GPS accuracy accepted for a capture.
+    INCIDENT_PHOTO_MAX_GPS_ACCURACY_METERS: float = 50.0
+    # How old a capture may be when it is uploaded.
+    INCIDENT_PHOTO_MAX_CAPTURE_AGE_MINUTES: int = 60
+    # How far ahead of the server clock a capture time may be.
+    INCIDENT_PHOTO_CAPTURE_CLOCK_SKEW_MINUTES: int = 5
     VOICE_NOTE_STORAGE_DIR: str = "storage/voice_notes"
     VOICE_NOTE_MAX_SIZE_BYTES: int = 5 * 1024 * 1024
 

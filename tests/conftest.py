@@ -92,3 +92,10 @@ def reset_rate_limits():
     limiter.reset()
     yield
     limiter.reset()
+
+
+@pytest.fixture(autouse=True)
+def allow_exif_photo_uploads(monkeypatch):
+    # Existing tests upload GPS-tagged files without capture details.
+    # Production leaves this off; the camera tests switch it off again.
+    monkeypatch.setattr(settings, "INCIDENT_PHOTO_ALLOW_EXIF_UPLOAD", True)

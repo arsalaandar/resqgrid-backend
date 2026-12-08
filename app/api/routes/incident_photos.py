@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
@@ -14,6 +14,7 @@ from app.models.incident_photo import IncidentPhoto
 from app.models.user import User
 from app.services.incident_access import get_visible_incident
 from app.services.incident_photo import upload_incident_photos
+from app.services.photo_capture import parse_captures
 
 router = APIRouter(
     prefix="/api/v1/incidents",
@@ -33,6 +34,11 @@ class IncidentPhotoResponse(BaseModel):
 
 class IncidentPhotoDetail(IncidentPhotoResponse):
     created_at: datetime
+    source: str
+    capture_latitude: float | None = None
+    capture_longitude: float | None = None
+    capture_accuracy_m: float | None = None
+    captured_at: datetime | None = None
 
 
 class IncidentPhotoUploadResponse(BaseModel):
@@ -49,16 +55,22 @@ class IncidentPhotoUploadResponse(BaseModel):
 def upload_photos(
     incident_id: int,
     files: list[UploadFile] = File(...),
+    # JSON list with one entry per photo, in the same order as the files:
+    # [{"latitude", "longitude", "accuracy_m", "captured_at"}, ...]
+    captures: str | None = Form(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     # A plain (sync) route runs in FastAPI's threadpool, so image decoding,
     # file writes and blocking database calls do not stall the event loop.
+    parsed = parse_captures(captures, len(files)) if captures is not None else None
+
     photos = upload_incident_photos(
         db=db,
         incident_id=incident_id,
         reporter_id=current_user.id,
         files=files,
+        captures=parsed,
     )
 
     return IncidentPhotoUploadResponse(

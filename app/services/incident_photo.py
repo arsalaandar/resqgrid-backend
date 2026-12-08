@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from io import BytesIO
 from pathlib import Path
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.incident import Incident
 from app.models.incident_photo import IncidentPhoto
+from app.services.photo_capture import PhotoCapture, verify_capture
 from app.services.photo_gps import distance_meters, extract_photo_gps
 
 logger = logging.getLogger(__name__)
@@ -62,8 +64,14 @@ def upload_incident_photos(
     incident_id: int,
     reporter_id: int,
     files: list[UploadFile],
+    captures: list[PhotoCapture] | None = None,
 ) -> list[IncidentPhoto]:
-    """Validate and store mandatory photos before reporting an incident."""
+    """Validate and store mandatory photos before reporting an incident.
+
+    `captures` holds the in-app camera's details for each photo, in the same
+    order as `files`. Without it, a photo is accepted only if the server allows
+    gallery uploads, and then its embedded EXIF GPS is used instead.
+    """
 
     min_count = settings.INCIDENT_PHOTO_MIN_COUNT
     max_count = settings.INCIDENT_PHOTO_MAX_COUNT
@@ -72,6 +80,18 @@ def upload_incident_photos(
         raise HTTPException(
             status_code=422,
             detail=f"Upload between {min_count} and {max_count} photos.",
+        )
+
+    if captures is None and not settings.INCIDENT_PHOTO_ALLOW_EXIF_UPLOAD:
+        raise HTTPException(
+            status_code=422,
+            detail="Photos must be taken with the in-app camera.",
+        )
+
+    if captures is not None and len(captures) != len(files):
+        raise HTTPException(
+            status_code=422,
+            detail="Send one set of capture details for each photo.",
         )
 
     # Lock the incident row to prevent concurrent uploads from both
@@ -99,11 +119,12 @@ def upload_incident_photos(
 
     written_paths: list[Path] = []
     photo_records: list[IncidentPhoto] = []
+    seen_hashes: set[str] = set()
     committed = False
     total_bytes = 0
 
     try:
-        for upload in files:
+        for index, upload in enumerate(files):
             content = upload.file.read(settings.INCIDENT_PHOTO_MAX_SIZE_BYTES + 1)
 
             if not content:
@@ -162,36 +183,61 @@ def upload_incident_photos(
                     detail="Only JPEG, PNG and WEBP photos are allowed.",
                 )
 
-            # Require valid embedded EXIF GPS coordinates. This is read from
-            # the original bytes; it is client-supplied metadata and can be
-            # forged, so it is a consistency check rather than proof of
-            # location.
-            try:
-                photo_lat, photo_lon = extract_photo_gps(content)
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "Photo rejected: valid embedded GPS coordinates "
-                        "are required. Capture a new GPS-tagged photo."
-                    ),
-                ) from exc
+            if captures is not None:
+                # The in-app camera sent where and when the photo was taken.
+                # These values come from the phone, so they are checked
+                # against the incident and kept with the photo.
+                capture = captures[index]
+                verify_capture(capture, incident.latitude, incident.longitude)
 
-            distance = distance_meters(
-                incident.latitude,
-                incident.longitude,
-                photo_lat,
-                photo_lon,
-            )
+                digest = hashlib.sha256(content).hexdigest()
+                if digest in seen_hashes:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="The same photo was added more than once.",
+                    )
+                seen_hashes.add(digest)
 
-            if distance > settings.INCIDENT_PHOTO_MAX_DISTANCE_METERS:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "Photo rejected: its embedded GPS coordinates "
-                        "are too far from the incident location."
-                    ),
+                source = "camera"
+                photo_lat = capture.latitude
+                photo_lon = capture.longitude
+                accuracy = capture.accuracy_m
+                captured_at = capture.captured_at
+            else:
+                # Gallery upload: require valid embedded EXIF GPS coordinates.
+                # This is read from the original bytes; it is client-supplied
+                # metadata and can be forged, so it is a consistency check
+                # rather than proof of location.
+                try:
+                    photo_lat, photo_lon = extract_photo_gps(content)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Photo rejected: valid embedded GPS coordinates "
+                            "are required. Capture a new GPS-tagged photo."
+                        ),
+                    ) from exc
+
+                distance = distance_meters(
+                    incident.latitude,
+                    incident.longitude,
+                    photo_lat,
+                    photo_lon,
                 )
+
+                if distance > settings.INCIDENT_PHOTO_MAX_DISTANCE_METERS:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Photo rejected: its embedded GPS coordinates "
+                            "are too far from the incident location."
+                        ),
+                    )
+
+                source = "exif"
+                accuracy = None
+                captured_at = None
 
             # Store a metadata-free re-encoded copy, never the original bytes.
             try:
@@ -225,6 +271,11 @@ def upload_incident_photos(
                     ],
                     content_type=ALLOWED_FORMATS[image_format],
                     size_bytes=len(stored_content),
+                    source=source,
+                    capture_latitude=photo_lat,
+                    capture_longitude=photo_lon,
+                    capture_accuracy_m=accuracy,
+                    captured_at=captured_at,
                 )
             )
 

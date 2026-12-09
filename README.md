@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/arsalaandar/resqgrid-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/arsalaandar/resqgrid-backend/actions/workflows/ci.yml)
 
-ResQGrid is the backend for an emergency incident reporting platform. Citizens and field officials report incidents with a location and photographs, officials review what happens in their area, and admins manage staff accounts. A later milestone shares incidents with an external Decision Support System (DSS).
+ResQGrid is the backend for an emergency incident reporting platform. Citizens and field officials report incidents with a location, camera photographs and an optional voice message, officials review what happens in their area, and admins manage staff accounts. A later milestone shares incidents with an external Decision Support System (DSS).
 
-The API is built with FastAPI and PostgreSQL. A Flutter mobile client is planned; this repository contains only the backend. The project is also a hands-on exercise in production-style backend engineering: security, testing, CI, observability and capacity planning.
+The API is built with FastAPI and PostgreSQL. A React and TypeScript web frontend (separate repository) uses this API, and an Android app that wraps it is planned; this repository contains only the backend. The project is also a hands-on exercise in production-style backend engineering: security, testing, CI, observability and capacity planning.
 
-> **Status:** authentication, role-based access control, incident reporting and photo upload are implemented and covered by about 390 automated tests that run against a real PostgreSQL database in CI. Structured logs, health checks, Prometheus metrics, a Grafana dashboard and alert rules are in place. A **demo** runs on Render's free tier (see [Deployment](#deployment)); it is not production-ready. See [Known limitations](#known-limitations) and [Roadmap](#roadmap).
+> **Status:** authentication, role-based access control, incident reporting with camera-verified photos, voice messages, retry-safe report submission and a staff workflow (status changes, notes, account management) are implemented and covered by about 440 automated tests that run against a real PostgreSQL database in CI. Structured logs, health checks, Prometheus metrics, a Grafana dashboard and alert rules are in place. A **demo** runs on Render's free tier (see [Deployment](#deployment)); it is not production-ready. See [Known limitations](#known-limitations) and [Roadmap](#roadmap).
 
 ## Contents
 
@@ -40,7 +40,8 @@ The API is built with FastAPI and PostgreSQL. A Flutter mobile client is planned
 | Database | PostgreSQL 16, SQLAlchemy 2, Alembic migrations |
 | Authentication | JWT access tokens and opaque, rotating refresh tokens |
 | Password hashing | `pwdlib` with Argon2id |
-| Images | Pillow |
+| OTP delivery | Fast2SMS for Indian numbers; a console provider for development |
+| Uploads | Pillow for photos; voice messages stored as validated audio files |
 | Rate limiting | SlowAPI (in-memory in development, Redis in production) |
 | Observability | Structured JSON logs, Prometheus metrics, Grafana dashboard, Prometheus alert rules |
 | Packaging | `uv` with a committed `uv.lock` |
@@ -81,7 +82,7 @@ Open `http://127.0.0.1:8000/docs` for the interactive API documentation.
 
 Without activating the environment, prefix commands with `uv run`, for example `uv run pytest`.
 
-To run the API in Docker instead, as the load tests do, use `docker compose --profile app up -d --build`. It builds the image, applies migrations and starts the API on `127.0.0.1:8000`, limited to 1 CPU and 512 MB.
+To run the API in Docker instead, as the load tests do, use `docker compose --profile app up -d --build`. It builds the image, applies migrations and starts the API on `127.0.0.1:8000`, limited to 1 CPU and 512 MB. If a container from an earlier build is still running, it holds port 8000 and serves old code; stop it first.
 
 Logs are JSON lines by default. For easier reading in a terminal, add `LOG_FORMAT=text` to `.env`. To run the monitoring stack (Prometheus and Grafana), see [Observability](#observability).
 
@@ -103,7 +104,8 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 | `JWT_ISSUER` / `JWT_AUDIENCE` | `resqgrid-api` / `resqgrid-mobile` | Token claims checked on every request |
 | `JWT_REFRESH_TOKEN_EXPIRE_DAYS` | `7` | Lifetime of one refresh token |
 | `JWT_SESSION_ABSOLUTE_EXPIRE_DAYS` | `30` | Maximum session age, however often it is refreshed |
-| `OTP_PROVIDER` | `console` | OTP delivery provider. `console` is allowed only in development |
+| `OTP_PROVIDER` | `console` | OTP delivery provider: `console` (development only) or `fast2sms` (Indian +91 numbers) |
+| `FAST2SMS_API_KEY` | none | Required when `OTP_PROVIDER=fast2sms`. Keep it out of git |
 | `OTP_HMAC_SECRET` | required | Keys the OTP verifier. At least 32 characters and different from the JWT secret |
 | `OTP_TTL_SECONDS` | `300` | OTP validity |
 | `OTP_MAX_ATTEMPTS` | `5` | Wrong guesses allowed per OTP |
@@ -121,12 +123,19 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 | `INCIDENT_PHOTO_MAX_SIZE_BYTES` | `10 MiB` | Per-photo size limit |
 | `INCIDENT_PHOTO_MAX_TOTAL_BYTES` | `60 MiB` | Combined size limit per upload |
 | `INCIDENT_PHOTO_MAX_PIXELS` | `40,000,000` | Decoded pixel limit per photo |
-| `INCIDENT_PHOTO_MAX_DISTANCE_METERS` | `100` | Maximum photo-to-incident GPS distance |
+| `INCIDENT_PHOTO_MAX_DISTANCE_METERS` | `100` | Maximum distance between a photo's capture position and the incident. Raise it (for example to `500`) so people can photograph hazards such as fires from a safe distance |
+| `INCIDENT_PHOTO_ALLOW_EXIF_UPLOAD` | `false` | When `false`, photos must come from the in-app camera with capture details. Turn on only to accept gallery photos with embedded GPS |
+| `INCIDENT_PHOTO_MAX_GPS_ACCURACY_METERS` | `50` | Worst GPS accuracy accepted for a capture |
+| `INCIDENT_PHOTO_MAX_CAPTURE_AGE_MINUTES` | `60` | How old a capture may be when uploaded |
+| `INCIDENT_PHOTO_CAPTURE_CLOCK_SKEW_MINUTES` | `5` | How far ahead of the server clock a capture time may be |
+| `VOICE_NOTE_STORAGE_DIR` | `storage/voice_notes` | Where voice messages are written |
+| `VOICE_NOTE_MAX_SIZE_BYTES` | `5 MiB` | Size limit per voice message |
 
 The app validates its settings at startup and refuses to start if:
 
 - either secret is shorter than 32 characters, or the two secrets are identical;
 - `JWT_SESSION_ABSOLUTE_EXPIRE_DAYS` is shorter than `JWT_REFRESH_TOKEN_EXPIRE_DAYS`;
+- `OTP_PROVIDER` is `fast2sms` and `FAST2SMS_API_KEY` is missing;
 - `APP_ENV` is `staging` or `production` while `OTP_PROVIDER` is `console` or `RATE_LIMIT_STORAGE_URI` is `memory://`;
 - `APP_ENV` is `staging` or `production` while metrics are enabled and `METRICS_TOKEN` is missing or equal to the JWT or OTP secret.
 
@@ -135,14 +144,16 @@ The app validates its settings at startup and refuses to start if:
 ```
 app/
   api/routes/     HTTP endpoints: auth, staff_auth, token, me, incidents,
-                  incident_photos, admin, health, metrics
+                  incident_photos, incident_voice, incident_updates, admin,
+                  health, metrics
   core/           settings, security, roles, rate limiting, logging,
                   request middleware, metrics definitions
   db/             engine, sessions, query and connection-pool instrumentation
   models/         SQLAlchemy models
   schemas/        request and response models
-  services/       business logic: OTP, refresh tokens, incidents, photos
-  providers/otp/  OTP delivery providers (console only so far)
+  services/       business logic: OTP, refresh tokens, incidents, photos,
+                  photo capture checks, voice messages
+  providers/otp/  OTP delivery providers (console and Fast2SMS)
 alembic/          database migrations
 scripts/          operational scripts, a traffic generator, load-test seeding
                   and a slow-query digest
@@ -160,6 +171,7 @@ docker-compose.yml  PostgreSQL, the API (profile `app`), monitoring (profile `mo
 **Authentication**
 
 - Citizen login with phone number and OTP. Codes are stored only as HMAC verifiers. Requests are throttled per phone number, and a new code invalidates earlier ones.
+- OTP codes can be sent by SMS through Fast2SMS (Indian +91 numbers). The console provider is allowed only when `APP_ENV` is `development`.
 - Staff login (`SUPER_ADMIN`, `ADMIN`, `OFFICIAL`) with phone and password. Login performs one password verification even for unknown numbers, so response time does not reveal which accounts exist. Outdated password hashes are upgraded automatically.
 - New staff accounts have a temporary password and cannot use any endpoint except password change until they set their own.
 
@@ -171,13 +183,24 @@ docker-compose.yml  PostgreSQL, the API (profile `app`), monitoring (profile `mo
 **Accounts**
 
 - A `SUPER_ADMIN` creates admins. Admins and super admins create officials, each with an assigned district and tehsil validated against the official J&K list in `app/core/incident_options.py`.
+- Admins and super admins can list staff accounts, deactivate or reactivate them, and set a temporary password. Deactivation ends all of the account's sessions.
 
 **Incidents**
 
 - A report is created as a `DRAFT` and becomes `REPORTED` only when 3 to 10 valid photos are uploaded.
-- Photos are validated by real image content (JPEG, PNG, WEBP), size, pixel count and embedded GPS, which must lie within 100 m of the incident. Stored copies are re-encoded **without EXIF or GPS metadata**.
+- Photos are taken with the in-app camera. At the moment of capture the phone sends its latitude, longitude, GPS accuracy and time. The server refuses a photo whose position is too far from the incident, whose GPS is too vague, or whose time is too old or in the future, and refuses the same photo added twice. The values are stored with each photo so officials can see how it was taken. Photos are also validated by real image content (JPEG, PNG, WEBP), size and pixel count, and stored copies are re-encoded **without EXIF or GPS metadata**.
+- A reporter can attach one voice message (up to 5 MiB) to an incident, so people who cannot type can still describe what is happening. Officials and admins can listen to it with the same access rules as the incident.
+- Report creation is safe to retry. A client sends an `Idempotency-Key`; if the response is lost and the client retries, the server returns the original incident instead of creating a second one.
 - Input is validated: known categories, districts and tehsils, bounded counts, a size limit on free-form departmental details, and no future incident times.
 - Access is role-aware: citizens see their own incidents, officials see submitted incidents in their jurisdiction, and admins see everything through a filterable, paginated list.
+- Staff move a submitted incident through its statuses and keep internal notes. Every change records who made it.
+
+**Web frontend (separate repository)**
+
+- React, TypeScript and Vite. In development it forwards `/api` to the backend, so the browser sees one origin and no CORS setup is needed.
+- A report is saved on the phone (IndexedDB) before it is sent, and sent again automatically when the connection returns. The same `Idempotency-Key` is reused on retries, so a dropped connection never creates a duplicate.
+- Voice messages can be recorded in the browser, and the description can be dictated with the browser's speech recognition (English, Hindi or Urdu where the browser supports it).
+- Photos come from an in-app camera screen that shows live GPS accuracy and the distance to the incident, and prints the coordinates and time onto each photo.
 
 **Platform**
 
@@ -203,10 +226,13 @@ All paths are under `/api/v1` unless shown. "Any user" means any authenticated a
 | GET | `/me` | Any user | The caller's profile, including an official's assigned district and tehsil |
 | GET | `/incidents/options` | Public | Categories, severity levels, damage situations, districts |
 | GET | `/incidents/options/tehsils` | Public | Tehsils for a district |
-| POST | `/incidents` | Any user | Create a `DRAFT` incident. Officials may only report inside their jurisdiction |
-| POST | `/incidents/{id}/photos` | Reporter | Upload 3 to 10 photos and submit the incident |
-| GET | `/incidents/{id}/photos` | Role-dependent | List an incident's photos. Same access as the incident |
+| POST | `/incidents` | Any user | Create a `DRAFT` incident. Officials may only report inside their jurisdiction. Optional `Idempotency-Key` header (8 to 64 characters: letters, digits, `_`, `-`): a retry with the same key returns the original incident with `200`; the same key with different data returns `409` |
+| POST | `/incidents/{id}/photos` | Reporter | Upload 3 to 10 camera photos with a `captures` form field (a JSON list with one entry per photo: `latitude`, `longitude`, `accuracy_m`, `captured_at`), and submit the incident |
+| GET | `/incidents/{id}/photos` | Role-dependent | List an incident's photos with how each was captured. Same access as the incident |
 | GET | `/incidents/{id}/photos/{photo_id}/image` | Role-dependent | The photo itself. Same access as the incident; sent with `Cache-Control: private` |
+| POST | `/incidents/{id}/voice` | Reporter | Attach one voice message (WebM, MP4/M4A or Ogg, up to 5 MiB) |
+| GET | `/incidents/{id}/voice` | Role-dependent | List an incident's voice messages. Same access as the incident |
+| GET | `/incidents/{id}/voice/{note_id}/audio` | Role-dependent | The audio itself. Same access as the incident |
 | GET | `/incidents/my` | Any user | The caller's own incidents (paginated) |
 | GET | `/incidents/assigned` | Official | Submitted incidents in the official's district and tehsil |
 | GET | `/incidents/{id}` | Role-dependent | Citizens: own. Officials: own jurisdiction. Admins: all |
@@ -240,12 +266,13 @@ Roles are defined once in `app/core/roles.py`. An unknown role name passed to `r
 
 ```
 POST /incidents          POST /incidents/{id}/photos
-   (create)       -->        (3-10 valid photos)
+   (create)       -->        (3-10 camera photos)
                   DRAFT  -------------------------->  REPORTED
 ```
 
 - A `DRAFT` is visible to its author and to admins. Other officials and citizens cannot see it.
 - Photo upload and the status change happen in one database transaction. If any photo is rejected, no files are kept and the incident stays a draft.
+- A report saved while offline reaches the server as a `DRAFT`. The reporter then adds photos from the camera while online.
 - Drafts that are never completed can be removed with `python -m scripts.purge_stale_drafts`.
 
 After the photos arrive, staff work the incident through four more statuses. Each change is recorded with who made it and an optional note.
@@ -286,9 +313,16 @@ alembic revision --autogenerate -m "describe"  # create a migration from model c
 alembic check                                  # fail if models and migrations disagree
 ```
 
-Review every autogenerated migration before committing it. After pulling a migration, run `alembic upgrade head` against **both** your development and test databases.
+Review every autogenerated migration before committing it. After pulling a migration, run `alembic upgrade head` against **both** your development and test databases. Tests do not create tables themselves, so a test database that was not migrated fails with "relation does not exist".
 
-Tables: `users`, `otp_challenges`, `refresh_tokens`, `incidents`, `incident_photos`.
+Tables: `users`, `otp_challenges`, `refresh_tokens`, `incidents`, `incident_photos`, `incident_updates`, `incident_voice_notes`.
+
+Recent migrations:
+
+- `a1d4e8c27b53`: staff timeline of notes and status changes (`incident_updates`).
+- `b7c3d9f1a246`: voice messages table (`incident_voice_notes`).
+- `c4e8a1b9d2f7`: idempotency key and request hash on `incidents`, unique per reporter.
+- `d8f2b6a3c914`: capture details on `incident_photos` (`source`, capture latitude, longitude, accuracy and time).
 
 Indexes on `incidents`: the primary key, `reporter_id`, `(status, created_at)`, `(created_at DESC, id DESC)` for the unfiltered admin list, and `(lower(district), lower(tehsil), created_at DESC, id DESC)` for officials' lists. The district, tehsil and category filters compare `lower(column)`, so an index on the plain column would not be used; they need expression indexes like the last one. Migration `f3a9c2d4b6e1` builds the two newest indexes with `CREATE INDEX CONCURRENTLY`, so inserts are not blocked while it runs.
 
@@ -393,7 +427,7 @@ Alertmanager is not configured, so alerts appear on the Prometheus page but do n
 
 ## Testing and CI
 
-Tests run against a dedicated PostgreSQL database named `resqgrid_test`. A safety check in `tests/conftest.py` refuses any other database name and refuses the application database. Each test runs inside a transaction that is rolled back, and rate-limit counters are reset before every test.
+Tests run against a dedicated PostgreSQL database named `resqgrid_test`. A safety check in `tests/conftest.py` refuses any other database name and refuses the application database. This keeps tests from writing fake data into real records. Each test runs inside a transaction that is rolled back, and rate-limit counters are reset before every test.
 
 ```powershell
 # One-time: create and migrate the test database
@@ -410,6 +444,8 @@ python -m pytest -q            # run everything
 ruff check .                   # lint
 ruff format .                  # format
 ```
+
+The test suite covers authentication, access control, incident visibility, the status workflow, account management, photo upload hardening, camera capture checks, voice messages, idempotent report creation and the Fast2SMS provider.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs lint, a formatting check, and the full test suite with a coverage report against a PostgreSQL service container on every push to `main` and every pull request. Dependencies are installed from `uv.lock` with `--frozen`, so a stale lock file fails the build. Dependabot proposes updates to GitHub Actions and Python packages weekly; CI tests each one before you merge it.
 
@@ -462,8 +498,8 @@ Change one thing per round, repeat the same stepped run, and record the result i
 A demo runs on Render's free tier at `https://resqgrid-backend-uw99.onrender.com` (API documentation at `/docs`). It exists to show the app running and to give the monitoring stack something real to watch. Be aware that:
 
 - The free instance sleeps when idle, so the first request after a quiet period can take about a minute.
-- It runs with `APP_ENV=development`, because no real SMS provider or Redis is configured yet. OTP codes are **printed to the server log**, and no SMS is sent.
-- Uploaded photos are stored on the instance's local disk and disappear when it restarts or redeploys.
+- It runs with `APP_ENV=development`, because no real SMS provider or Redis is configured yet. OTP codes are **printed to the server log**, and no SMS is sent. The Fast2SMS provider is implemented, but the demo uses the console provider unless `OTP_PROVIDER=fast2sms` and an API key are set.
+- Uploaded photos and voice messages are stored on the instance's local disk and disappear when it restarts or redeploys.
 - `/metrics` is protected by a bearer token.
 
 Render service settings for this repository:
@@ -478,7 +514,7 @@ Render service settings for this repository:
 
 Use `/health/live` for the platform health check. A check that depends on the database (`/health/ready`) would make the platform restart a healthy app during a database outage, which does not fix the database. Create the first super admin by running `python -m scripts.bootstrap_super_admin` locally with `DATABASE_URL` pointed at the hosted database.
 
-A real production setup needs the items under [Roadmap](#roadmap): an SMS provider, Redis for shared rate limits, object storage for photos, backups and `APP_ENV=production`.
+A real production setup needs the items under [Roadmap](#roadmap): Redis for shared rate limits, object storage for photos and voice messages, backups and `APP_ENV=production`.
 
 ## Development workflow
 
@@ -496,8 +532,10 @@ A real production setup needs the items under [Roadmap](#roadmap): an SMS provid
 - The JWT algorithm is fixed by the server, never read from the token, and issuer, audience and required claims are enforced.
 - The caller's role is read from the database on every request, so role changes and deactivation take effect immediately.
 - Passwords are Argon2id hashes with a 12-character minimum. Public login errors are identical for unknown users and wrong passwords.
-- Ownership and jurisdiction are checked on the server for every incident and photo operation.
-- Uploads are validated by decoding the image, never by filename or client content type, and are re-encoded without metadata before storage.
+- Ownership and jurisdiction are checked on the server for every incident, photo and voice message operation.
+- Uploads are validated by decoding the image or recognising the audio container, never by filename or client content type, and photos are re-encoded without metadata before storage.
+- Photo capture details come from the phone, so they are checked against the incident (distance, accuracy, age) and stored with the photo. A determined person with a fake-location tool can still fake them; see [Known limitations](#known-limitations).
+- Idempotency keys are scoped to the reporter, and a key reused with different data is refused.
 - The database port in `docker-compose.yml` is bound to `127.0.0.1`, and so are the Prometheus and Grafana ports.
 - Logs record route templates, never raw URLs, query strings, request bodies, passwords, tokens or OTPs. Caller-supplied request IDs are validated before use.
 - Unhandled errors and failed readiness checks return generic responses; details go only to the log.
@@ -506,13 +544,15 @@ A real production setup needs the items under [Roadmap](#roadmap): an SMS provid
 
 ## Known limitations
 
-- **Photo GPS is client-supplied.** EXIF coordinates can be forged, so the 100 m check catches honest mistakes, not deliberate fraud.
-- **Photos are stored on local disk.** Use object storage before running more than one instance. On the Render free tier they are lost on every restart.
+- **Photo location is client-supplied.** The in-app camera stamps and records the phone's GPS reading, and the server checks it, but a fake-location app or a direct API call can still forge it. Strong protection needs a native app with device attestation (for example Play Integrity).
+- **Photos and voice messages are stored on local disk.** Use object storage before running more than one instance. On the Render free tier they are lost on every restart.
+- **Reports saved offline do not include photos.** Photos are added after the report reaches the server, so an offline report stays a draft until then.
+- **Speech-to-text uses the browser.** In Chrome the dictated audio is processed by Google's speech service, and it is not available in every browser.
 - **No audit log yet.** Admin access to reporter phone numbers is not recorded.
 - **A lost refresh response looks like token reuse.** If the server rotates a token but the client never receives the reply, the retry revokes the session family and the user must sign in again.
 - **Naive timestamps** (no timezone) in `incident_datetime` are accepted but cannot be checked against the clock.
 - **No request body size limit in the app.** Set one at the reverse proxy.
-- **No security headers or CORS configuration yet.**
+- **No security headers or CORS configuration yet.** The web frontend avoids CORS in development by forwarding `/api`, but an app served from another origin will need it.
 - **The demo is not production.** It uses the console OTP provider and in-memory rate limiting, and there is no staging environment or backup plan. The API has a Dockerfile, but the Render demo does not use it.
 - **Metrics are per process.** With several Uvicorn workers each would report its own numbers. Prometheus multiprocess mode would be needed.
 - **Alerts are only a first version.** There is no Alertmanager, so nothing is delivered to a phone or inbox, and rules are evaluated only while Prometheus is running (currently on a developer machine). The first 5xx on a brand-new route/status series is not counted by the rate-based alerts, because Prometheus cannot see a counter go from 0 to 1 on a series it has just created.
@@ -523,13 +563,14 @@ A real production setup needs the items under [Roadmap](#roadmap): an SMS provid
 
 1. Load testing and capacity planning (in progress): the seeding script, Locust scenarios, a resource-limited container, a Round 0 baseline and list indexes are done. Round 2 adds a limit on concurrent requests (see [Database and migrations](#database-and-migrations)). Next: re-measure the collapse, then workers and caching, one change per round.
 2. Append-only audit log for logins, account changes, status changes and admin data access.
-3. Incident status workflow with per-role transitions.
-4. Object storage for photos with authorized, short-lived download links.
-5. A real OTP provider (SMS) and Redis-backed rate limiting, so the app can run with `APP_ENV=production`.
-6. Staging environment and production deployment of the API image (the Dockerfile exists) with managed PostgreSQL, backups and runbooks.
-7. Security headers and CORS.
-8. DSS integration using a transactional outbox with retries and signed payloads.
-9. Alertmanager with a notification channel, log search (Loki or an ELK stack) and error tracking (Sentry).
+3. Object storage for photos and voice messages with authorized, short-lived download links.
+4. Redis-backed rate limiting, so the app can run with `APP_ENV=production`. The Fast2SMS provider is done.
+5. Staging environment and production deployment of the API image (the Dockerfile exists) with managed PostgreSQL, backups and runbooks.
+6. Security headers and CORS.
+7. Android app that wraps the web frontend (CORS, an absolute API address, secure token storage).
+8. An urgent report path for incidents without photos, marked as unverified.
+9. DSS integration using a transactional outbox with retries and signed payloads.
+10. Alertmanager with a notification channel, log search (Loki or an ELK stack) and error tracking (Sentry).
 
 ## Change log
 
@@ -537,6 +578,10 @@ Newest first. Add a line for every merged feature or fix.
 
 | Date | Change |
 |---|---|
+| 2026-12 | Camera-verified photos: capture position, accuracy and time sent with each photo and checked by the server; gallery uploads off by default (migration `d8f2b6a3c914`) |
+| 2026-12 | Retry-safe report creation with an `Idempotency-Key` header (migration `c4e8a1b9d2f7`) |
+| 2026-12 | Voice messages on incidents: upload, list and playback (migration `b7c3d9f1a246`) |
+| 2026-12 | Fast2SMS OTP provider for Indian numbers |
 | 2026-11 | Staff workflow: photo list and image endpoints, incident status changes with notes and history (migration `a1d4e8c27b53`), account management (list, deactivate, reset password), and the assigned district and tehsil in `/me` and the staff login response |
 | 2026-11 | Round 2 of load testing: a limit on concurrent requests (`MAX_CONCURRENT_REQUESTS`) with a wait queue and a 503 when overloaded, plus the `http_requests_waiting` and `http_requests_shed_total` metrics |
 | 2026-11 | Round 1 of load testing: list indexes on `incidents` (`created_at, id` and `lower(district), lower(tehsil), created_at, id`), built concurrently by migration `f3a9c2d4b6e1`; the last healthy level rose from 150 to 250 simulated users |

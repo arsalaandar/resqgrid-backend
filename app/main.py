@@ -18,6 +18,7 @@ from app.api.routes.incident_voice import router as incident_voice_router
 from app.api.routes.incidents import router as incidents_router
 from app.api.routes.me import router as me_router
 from app.api.routes.metrics import router as metrics_router
+from app.api.routes.official_alerts import router as official_alerts_router
 from app.api.routes.staff_auth import router as staff_auth_router
 from app.api.routes.token import router as token_router
 from app.core.concurrency import ConcurrencyLimitMiddleware
@@ -111,6 +112,7 @@ app.include_router(incident_updates_router)
 app.include_router(staff_auth_router)
 app.include_router(token_router)
 app.include_router(health_router)
+app.include_router(official_alerts_router)
 
 if settings.METRICS_ENABLED:
     app.include_router(metrics_router)

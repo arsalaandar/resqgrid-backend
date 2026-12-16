@@ -8,6 +8,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from app.api.routes.admin import router as admin_router
+from app.api.routes.advisories import router as advisories_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.health import router as health_router
 from app.api.routes.incident_photos import (
@@ -19,6 +20,7 @@ from app.api.routes.incidents import router as incidents_router
 from app.api.routes.me import router as me_router
 from app.api.routes.metrics import router as metrics_router
 from app.api.routes.official_alerts import router as official_alerts_router
+from app.api.routes.road_advisory import router as road_advisory_router
 from app.api.routes.staff_auth import router as staff_auth_router
 from app.api.routes.token import router as token_router
 from app.core.concurrency import ConcurrencyLimitMiddleware
@@ -113,6 +115,8 @@ app.include_router(staff_auth_router)
 app.include_router(token_router)
 app.include_router(health_router)
 app.include_router(official_alerts_router)
+app.include_router(advisories_router)
+app.include_router(road_advisory_router)
 
 if settings.METRICS_ENABLED:
     app.include_router(metrics_router)

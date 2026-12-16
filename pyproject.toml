@@ -17,6 +17,7 @@ dependencies = [
     "slowapi==0.1.10",
     "redis==8.2.0",
     "prometheus-client>=0.26.0",
+    "pypdf",
 ]
 
 [dependency-groups]

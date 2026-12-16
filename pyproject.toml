@@ -4,11 +4,11 @@ version = "1.0.0"
 description = "Emergency incident reporting and response platform API"
 requires-python = ">=3.13"
 dependencies = [
-    "fastapi==0.165.2",
-    "uvicorn[standard]==0.55.0",
+    "fastapi==0.168.0",
+    "uvicorn[standard]==0.56.0",
     "SQLAlchemy==2.1.6",
     "alembic==1.20.1",
-    "psycopg[binary]==3.3.9",
+    "psycopg[binary]==3.3.10",
     "PyJWT==2.15.1",
     "pwdlib[argon2]==0.4.2",
     "pydantic-settings==2.16.4",
@@ -26,7 +26,7 @@ dev = [
     "pytest-cov==7.1.0",
     "pytest-dotenv==0.5.2",
     "httpx==0.29.0",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     "locust==2.48.0",
 ]
 

@@ -1,4 +1,4 @@
-# Production stack for the EC2 server: API + Redis only.
+# Production stack for the EC2 server: Caddy (HTTPS) + API + Redis.
 # The database is RDS, so there is no Postgres, Prometheus or Grafana here.
 # Start: docker compose -f docker-compose.prod.yml up -d --build
 
@@ -8,6 +8,20 @@ x-shared-env: &shared-env
   RATE_LIMIT_STORAGE_URI: redis://redis:6379/0
 
 services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: resqgrid-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+
   redis:
     image: redis:7-alpine
     container_name: resqgrid-redis
@@ -46,9 +60,9 @@ services:
       <<: *shared-env
       INCIDENT_PHOTO_STORAGE_DIR: /app/storage/incident_photos
       VOICE_NOTE_STORAGE_DIR: /app/storage/voice_notes
-      # Only nginx on this server can reach port 8000 (bound to 127.0.0.1 and
-      # blocked by the security group), so trusting its forwarded client IP is
-      # safe. Without this, every visitor shares one rate-limit bucket.
+      # Only Caddy (inside the private Docker network) and local tools on this
+      # server can reach the API, so trusting the forwarded client IP is safe.
+      # Without this, every visitor shares one rate-limit bucket.
       FORWARDED_ALLOW_IPS: "*"
     depends_on:
       migrate:
@@ -67,3 +81,5 @@ services:
 
 volumes:
   photos_data:
+  caddy_data:
+  caddy_config:

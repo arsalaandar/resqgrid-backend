@@ -1,0 +1,69 @@
+# Production stack for the EC2 server: API + Redis only.
+# The database is RDS, so there is no Postgres, Prometheus or Grafana here.
+# Start: docker compose -f docker-compose.prod.yml up -d --build
+
+x-shared-env: &shared-env
+  # Settings validation refuses in-memory rate limiting in production, so the
+  # migration job needs this too, not just the API.
+  RATE_LIMIT_STORAGE_URI: redis://redis:6379/0
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: resqgrid-redis
+    restart: unless-stopped
+    # Rate-limit counters only. Nothing here needs to survive a restart.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  migrate:
+    build: .
+    image: resqgrid-api:prod
+    command: ["alembic", "upgrade", "head"]
+    env_file: .env
+    environment:
+      <<: *shared-env
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    image: resqgrid-api:prod
+    container_name: resqgrid-api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      <<: *shared-env
+      INCIDENT_PHOTO_STORAGE_DIR: /app/storage/incident_photos
+      VOICE_NOTE_STORAGE_DIR: /app/storage/voice_notes
+      # Only nginx on this server can reach port 8000 (bound to 127.0.0.1 and
+      # blocked by the security group), so trusting its forwarded client IP is
+      # safe. Without this, every visitor shares one rate-limit bucket.
+      FORWARDED_ALLOW_IPS: "*"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - photos_data:/app/storage
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+
+volumes:
+  photos_data:

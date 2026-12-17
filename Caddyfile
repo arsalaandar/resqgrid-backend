@@ -1,7 +1,16 @@
+{
+	servers {
+		# The visitor IP arrives in X-Forwarded-For from Vercel. Trusting it keeps
+		# the per-visitor rate limits per visitor. A caller who bypasses Vercel
+		# could fake it, which is acceptable for this demo.
+		trusted_proxies static 0.0.0.0/0 ::/0
+	}
+}
+
 resqgrid.duckdns.org {
-    encode zstd gzip
-    request_body {
-        max_size 70MB
-    }
-    reverse_proxy api:8000
+	encode zstd gzip
+	request_body {
+		max_size 70MB
+	}
+	reverse_proxy api:8000
 }

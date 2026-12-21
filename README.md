@@ -2,11 +2,13 @@
 
 [![CI](https://github.com/arsalaandar/resqgrid-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/arsalaandar/resqgrid-backend/actions/workflows/ci.yml)
 
-ResQGrid is the backend for an emergency incident reporting platform. Citizens and field officials report incidents with a location, camera photographs and an optional voice message, officials review what happens in their area, and admins manage staff accounts. A later milestone shares incidents with an external Decision Support System (DSS).
+ResQGrid is the backend for an emergency incident reporting platform for Jammu & Kashmir. Citizens and field officials report incidents with a location, camera photographs and an optional voice message, officials review what happens in their area, and admins manage staff accounts. Public pages also show official NDMA SACHET alerts and the J&K Traffic Police road advisory. A later milestone shares incidents with an external Decision Support System (DSS).
 
-The API is built with FastAPI and PostgreSQL. A React and TypeScript web frontend (separate repository) uses this API, and an Android app that wraps it is planned; this repository contains only the backend. The project is also a hands-on exercise in production-style backend engineering: security, testing, CI, observability and capacity planning.
+The API is built with FastAPI and PostgreSQL. A React and TypeScript web frontend ([resqgrid-frontend](https://github.com/arsalaandar/resqgrid-frontend), separate repository) uses this API, and an Android app that wraps it is planned; this repository contains only the backend. The project is also a hands-on exercise in production-style backend engineering: security, testing, CI, observability, capacity planning and deployment.
 
-> **Status:** authentication, role-based access control, incident reporting with camera-verified photos, voice messages, retry-safe report submission and a staff workflow (status changes, notes, account management) are implemented and covered by about 440 automated tests that run against a real PostgreSQL database in CI. Structured logs, health checks, Prometheus metrics, a Grafana dashboard and alert rules are in place. A **demo** runs on Render's free tier (see [Deployment](#deployment)); it is not production-ready. See [Known limitations](#known-limitations) and [Roadmap](#roadmap).
+> **Status:** authentication (SMS OTP through Fast2SMS for citizens, password for staff), role-based access control, incident reporting with camera-verified photos, voice messages, retry-safe report submission, a staff workflow (status changes, notes, account management), official alert and road advisory feeds, structured logs, health checks, Prometheus metrics, a Grafana dashboard and alert rules are implemented. About 470 automated tests run against a real PostgreSQL database in CI. The API runs with `APP_ENV=production` on AWS (EC2, RDS PostgreSQL, Redis, Caddy for HTTPS) behind a Vercel-hosted frontend; see [Production deployment (AWS)](#production-deployment-aws). It is a portfolio and demonstration project, not an official service. See [Known limitations](#known-limitations) and [Roadmap](#roadmap).
+
+> **Disclaimer:** ResQGrid is a demonstration project and is not affiliated with any government body. In an emergency, call 112.
 
 ## Contents
 
@@ -24,7 +26,8 @@ The API is built with FastAPI and PostgreSQL. A React and TypeScript web fronten
 - [Testing and CI](#testing-and-ci)
 - [Load testing](#load-testing)
 - [Scripts](#scripts)
-- [Deployment](#deployment)
+- [Production deployment (AWS)](#production-deployment-aws)
+- [Deployment notes](#deployment-notes)
 - [Development workflow](#development-workflow)
 - [Security design](#security-design)
 - [Known limitations](#known-limitations)
@@ -43,11 +46,12 @@ The API is built with FastAPI and PostgreSQL. A React and TypeScript web fronten
 | OTP delivery | Fast2SMS for Indian numbers; a console provider for development |
 | Uploads | Pillow for photos; voice messages stored as validated audio files |
 | Rate limiting | SlowAPI (in-memory in development, Redis in production) |
+| Official data | NDMA SACHET alert feed, J&K Traffic Police road advisory PDF (`pypdf`, extractive text only, no AI) |
 | Observability | Structured JSON logs, Prometheus metrics, Grafana dashboard, Prometheus alert rules |
 | Packaging | `uv` with a committed `uv.lock` |
 | Tests and lint | pytest, pytest-asyncio, httpx, Ruff, promtool (alert rules) |
 | CI | GitHub Actions, Dependabot |
-| Hosting (demo) | Render free tier |
+| Production hosting | AWS EC2 (Docker Compose), RDS PostgreSQL 16, Redis 7 container, Caddy reverse proxy with automatic HTTPS; frontend on Vercel |
 
 ## Quick start
 
@@ -123,7 +127,7 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 | `INCIDENT_PHOTO_MAX_SIZE_BYTES` | `10 MiB` | Per-photo size limit |
 | `INCIDENT_PHOTO_MAX_TOTAL_BYTES` | `60 MiB` | Combined size limit per upload |
 | `INCIDENT_PHOTO_MAX_PIXELS` | `40,000,000` | Decoded pixel limit per photo |
-| `INCIDENT_PHOTO_MAX_DISTANCE_METERS` | `100` | Maximum distance between a photo's capture position and the incident. Raise it (for example to `500`) so people can photograph hazards such as fires from a safe distance |
+| `INCIDENT_PHOTO_MAX_DISTANCE_METERS` | `100` | Maximum distance between a photo's capture position and the incident. The production deployment sets `500` so people can photograph hazards such as fires from a safe distance. The frontend reads its own `VITE_MAX_PHOTO_DISTANCE_M` and should match |
 | `INCIDENT_PHOTO_ALLOW_EXIF_UPLOAD` | `false` | When `false`, photos must come from the in-app camera with capture details. Turn on only to accept gallery photos with embedded GPS |
 | `INCIDENT_PHOTO_MAX_GPS_ACCURACY_METERS` | `50` | Worst GPS accuracy accepted for a capture |
 | `INCIDENT_PHOTO_MAX_CAPTURE_AGE_MINUTES` | `60` | How old a capture may be when uploaded |
@@ -136,7 +140,7 @@ The app validates its settings at startup and refuses to start if:
 - either secret is shorter than 32 characters, or the two secrets are identical;
 - `JWT_SESSION_ABSOLUTE_EXPIRE_DAYS` is shorter than `JWT_REFRESH_TOKEN_EXPIRE_DAYS`;
 - `OTP_PROVIDER` is `fast2sms` and `FAST2SMS_API_KEY` is missing;
-- `APP_ENV` is `staging` or `production` while `OTP_PROVIDER` is `console` or `RATE_LIMIT_STORAGE_URI` is `memory://`;
+- `APP_ENV` is `staging` or `production` while `OTP_PROVIDER` is `console` or `RATE_LIMIT_STORAGE_URI` is `memory://` (so production needs Redis and a real SMS provider);
 - `APP_ENV` is `staging` or `production` while metrics are enabled and `METRICS_TOKEN` is missing or equal to the JWT or OTP secret.
 
 ## Project structure
@@ -145,14 +149,15 @@ The app validates its settings at startup and refuses to start if:
 app/
   api/routes/     HTTP endpoints: auth, staff_auth, token, me, incidents,
                   incident_photos, incident_voice, incident_updates, admin,
-                  health, metrics
+                  official_alerts, advisories, road_advisory, health, metrics
   core/           settings, security, roles, rate limiting, logging,
                   request middleware, metrics definitions
   db/             engine, sessions, query and connection-pool instrumentation
   models/         SQLAlchemy models
   schemas/        request and response models
   services/       business logic: OTP, refresh tokens, incidents, photos,
-                  photo capture checks, voice messages
+                  photo capture checks, voice messages, NDMA advisories,
+                  road advisory
   providers/otp/  OTP delivery providers (console and Fast2SMS)
 alembic/          database migrations
 scripts/          operational scripts, a traffic generator, load-test seeding
@@ -164,6 +169,8 @@ monitoring/       Prometheus config, alert rules and tests, Grafana dashboard
 .github/          CI workflow and Dependabot configuration
 Dockerfile        API image (multi-stage build, runs as a non-root user)
 docker-compose.yml  PostgreSQL, the API (profile `app`), monitoring (profile `monitoring`)
+docker-compose.prod.yml  Production stack: Caddy, Redis, one-shot migrations, the API
+Caddyfile         HTTPS reverse proxy configuration for production
 ```
 
 ## What is implemented
@@ -195,6 +202,12 @@ docker-compose.yml  PostgreSQL, the API (profile `app`), monitoring (profile `mo
 - Access is role-aware: citizens see their own incidents, officials see submitted incidents in their jurisdiction, and admins see everything through a filterable, paginated list.
 - Staff move a submitted incident through its statuses and keep internal notes. Every change records who made it.
 
+**Official information for the public**
+
+- **NDMA SACHET alerts.** The backend reads the NDMA SACHET feed politely (at most once every ten minutes, with a timeout and a size limit), keeps only alerts that mention a J&K district, stores them and shows the text as issued with a link to the source. Served at `/api/v1/public/advisories`; no login needed.
+- **Road advisory.** The J&K Traffic Police advisory PDF is fetched and parsed with `pypdf` into a table of road statuses and the traffic control unit contacts. The text is extracted, not generated or summarised by AI, and the page links to the original. Refreshes are more frequent in the afternoon window when the daily advisory is usually published. Served at `/api/v1/public/road-advisory`; no login needed.
+- **Official alerts for officials.** `GET /api/v1/incidents/assigned/summary` tells a field official how many reports in their district and tehsil still wait for acknowledgement, and the id of the newest one, so the app can show a badge and play a sound when a new report arrives.
+
 **Web frontend (separate repository)**
 
 - React, TypeScript and Vite. In development it forwards `/api` to the backend, so the browser sees one origin and no CORS setup is needed.
@@ -224,6 +237,8 @@ All paths are under `/api/v1` unless shown. "Any user" means any authenticated a
 | POST | `/auth/refresh` | Public (refresh token) | Rotate a refresh token and get a new access token |
 | POST | `/auth/logout` | Public (refresh token) | Revoke a session. Always succeeds |
 | GET | `/me` | Any user | The caller's profile, including an official's assigned district and tehsil |
+| GET | `/public/advisories` | Public | Recent NDMA SACHET alerts that mention a J&K district. 60 per minute per IP |
+| GET | `/public/road-advisory` | Public | The latest road advisory table and traffic control unit contacts, with a link to the source. 60 per minute per IP |
 | GET | `/incidents/options` | Public | Categories, severity levels, damage situations, districts |
 | GET | `/incidents/options/tehsils` | Public | Tehsils for a district |
 | POST | `/incidents` | Any user | Create a `DRAFT` incident. Officials may only report inside their jurisdiction. Optional `Idempotency-Key` header (8 to 64 characters: letters, digits, `_`, `-`): a retry with the same key returns the original incident with `200`; the same key with different data returns `409` |
@@ -235,6 +250,7 @@ All paths are under `/api/v1` unless shown. "Any user" means any authenticated a
 | GET | `/incidents/{id}/voice/{note_id}/audio` | Role-dependent | The audio itself. Same access as the incident |
 | GET | `/incidents/my` | Any user | The caller's own incidents (paginated) |
 | GET | `/incidents/assigned` | Official | Submitted incidents in the official's district and tehsil |
+| GET | `/incidents/assigned/summary` | Official | Count of reports waiting for acknowledgement and the newest id (drives the badge and sound) |
 | GET | `/incidents/{id}` | Role-dependent | Citizens: own. Officials: own jurisdiction. Admins: all |
 | POST | `/incidents/{id}/status` | Official, Admin, Super admin | Move a submitted incident to its next status, with an optional note |
 | POST | `/incidents/{id}/notes` | Official, Admin, Super admin | Add an internal note |
@@ -299,9 +315,11 @@ REPORTED --> ACKNOWLEDGED --> IN_PROGRESS --> RESOLVED
 | `POST /auth/refresh` | 30 per minute |
 | `POST /auth/logout` | 30 per minute |
 
-Violations return `429`. OTP sends are also limited **per phone number** in the OTP service, and a throttled request receives the same response as a successful one.
+The public advisory endpoints are limited to 60 per minute per IP. Violations return `429`. OTP sends are also limited **per phone number** in the OTP service, and a throttled request receives the same response as a successful one.
 
-Behind a reverse proxy, start Uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy IP>` so the real client IP is used. Never trust forwarded headers from arbitrary clients.
+Per-IP counters are kept in Redis in production (`RATE_LIMIT_STORAGE_URI=redis://...`), so they are shared and survive an API restart.
+
+Behind a reverse proxy, start Uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy IP>` so the real client IP is used. Never trust forwarded headers from arbitrary clients. In the AWS deployment the browser talks to Vercel, which forwards `/api` to Caddy, which forwards to the API. Caddy is configured to trust the forwarded headers of that chain and the API container sets `FORWARDED_ALLOW_IPS="*"`, which is acceptable only because the API port is bound to `127.0.0.1` and reachable solely through Caddy.
 
 ## Database and migrations
 
@@ -315,7 +333,7 @@ alembic check                                  # fail if models and migrations d
 
 Review every autogenerated migration before committing it. After pulling a migration, run `alembic upgrade head` against **both** your development and test databases. Tests do not create tables themselves, so a test database that was not migrated fails with "relation does not exist".
 
-Tables: `users`, `otp_challenges`, `refresh_tokens`, `incidents`, `incident_photos`, `incident_updates`, `incident_voice_notes`.
+Tables: `users`, `otp_challenges`, `refresh_tokens`, `incidents`, `incident_photos`, `incident_updates`, `incident_voice_notes`, `advisories`, `road_advisories`.
 
 Recent migrations:
 
@@ -323,6 +341,8 @@ Recent migrations:
 - `b7c3d9f1a246`: voice messages table (`incident_voice_notes`).
 - `c4e8a1b9d2f7`: idempotency key and request hash on `incidents`, unique per reporter.
 - `d8f2b6a3c914`: capture details on `incident_photos` (`source`, capture latitude, longitude, accuracy and time).
+- `e5a7c3d91b28`: NDMA SACHET alerts (`advisories`).
+- `f1b8d4e62a97`: road advisories (`road_advisories`).
 
 Indexes on `incidents`: the primary key, `reporter_id`, `(status, created_at)`, `(created_at DESC, id DESC)` for the unfiltered admin list, and `(lower(district), lower(tehsil), created_at DESC, id DESC)` for officials' lists. The district, tehsil and category filters compare `lower(column)`, so an index on the plain column would not be used; they need expression indexes like the last one. Migration `f3a9c2d4b6e1` builds the two newest indexes with `CREATE INDEX CONCURRENTLY`, so inserts are not blocked while it runs.
 
@@ -377,7 +397,7 @@ Metrics live in the memory of one process. With several Uvicorn workers each wou
 Prometheus and Grafana run in Docker Compose behind a `monitoring` profile, so a plain `docker compose up -d` still starts only PostgreSQL.
 
 1. Create `monitoring/metrics_token` containing only the metrics token, on one line. The file is Git-ignored (`monitoring/metrics_token*`). Create it **before** starting the stack, otherwise Docker creates a folder with that name.
-2. `monitoring/prometheus.yml` scrapes the Render demo by default. To watch an app running on your own computer instead, comment out the `resqgrid-render` job and uncomment `resqgrid-local`.
+2. `monitoring/prometheus.yml` was written for the earlier Render demo. To watch an app running on your own computer, comment out the `resqgrid-render` job and uncomment `resqgrid-local`. The production deployment runs with `METRICS_ENABLED=false`, so it is not scraped.
 3. Start the stack:
 
 ```powershell
@@ -445,7 +465,7 @@ ruff check .                   # lint
 ruff format .                  # format
 ```
 
-The test suite covers authentication, access control, incident visibility, the status workflow, account management, photo upload hardening, camera capture checks, voice messages, idempotent report creation and the Fast2SMS provider.
+About 470 tests pass. The test suite covers authentication, access control, incident visibility, the status workflow, account management, photo upload hardening, camera capture checks, voice messages, idempotent report creation, the Fast2SMS provider, the SACHET feed reader and the road advisory parser.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs lint, a formatting check, and the full test suite with a coverage report against a PostgreSQL service container on every push to `main` and every pull request. Dependencies are installed from `uv.lock` with `--frozen`, so a stale lock file fails the build. Dependabot proposes updates to GitHub Actions and Python packages weekly; CI tests each one before you merge it.
 
@@ -493,28 +513,69 @@ Change one thing per round, repeat the same stepped run, and record the result i
 | `python -m scripts.seed_load_test_data --confirm` | Fill a **local** database with fake users and incidents for load tests. Options: `--citizens`, `--officials`, `--admins`, `--incidents`, `--seed`, `--reset` |
 | `docker logs resqgrid-postgres --since 15m 2>&1 \| python -m scripts.slow_query_digest` | Summarise PostgreSQL slow-query log lines, grouped by statement. Needs `log_min_duration_statement` set (see [Load testing](#load-testing)) |
 
-## Deployment
+## Production deployment (AWS)
 
-A demo runs on Render's free tier at `https://resqgrid-backend-uw99.onrender.com` (API documentation at `/docs`). It exists to show the app running and to give the monitoring stack something real to watch. Be aware that:
+The live system is deployed like this:
 
-- The free instance sleeps when idle, so the first request after a quiet period can take about a minute.
-- It runs with `APP_ENV=development`, because no real SMS provider or Redis is configured yet. OTP codes are **printed to the server log**, and no SMS is sent. The Fast2SMS provider is implemented, but the demo uses the console provider unless `OTP_PROVIDER=fast2sms` and an API key are set.
-- Uploaded photos and voice messages are stored on the instance's local disk and disappear when it restarts or redeploys.
-- `/metrics` is protected by a bearer token.
+```
+Browser
+  -> Vercel (static React build; vercel.json rewrites /api/* to the API domain)
+  -> Caddy (HTTPS certificate from Let's Encrypt, request body limit 70 MB)
+  -> FastAPI container (Uvicorn, one container, bound to 127.0.0.1:8000)
+  -> RDS PostgreSQL 16 (private, not publicly accessible)
 
-Render service settings for this repository:
+Redis 7 container (rate-limit counters only, no persistence)
+EBS volume (Docker volume) for photos and voice messages
+```
 
-| Setting | Value |
+Everything except the frontend and the database runs on one EC2 instance (Ubuntu, Docker and Docker Compose, 2 GiB RAM plus swap) in the Mumbai region (`ap-south-1`) with an Elastic IP. The API is served on a free DuckDNS subdomain, `https://resqgrid.duckdns.org`; health check: `https://resqgrid.duckdns.org/health/ready`.
+
+| Part | Choice |
 |---|---|
-| Build command | `uv sync --frozen && uv cache prune --ci` |
-| Start command | `uv run --no-sync alembic upgrade head && uv run --no-sync uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
-| Python version | Read from `.python-version` (3.13) |
-| Health check path | `/health/live` |
-| Environment | `APP_ENV`, `DATABASE_URL` (with the `postgresql+psycopg://` prefix), `JWT_SECRET_KEY`, `OTP_HMAC_SECRET`, `METRICS_TOKEN` |
+| Database | RDS PostgreSQL 16 on `db.t4g.micro`, 20 GiB, private subnet access only, 7-day automated backups |
+| Compute | One EC2 instance running `docker-compose.prod.yml` |
+| HTTPS | Caddy with automatic certificates; `trusted_proxies` set so the visitor IP forwarded by Vercel is used for rate limits |
+| Rate limits | Redis container (`RATE_LIMIT_STORAGE_URI=redis://redis:6379/0`) |
+| OTP | Fast2SMS (`OTP_PROVIDER=fast2sms`), Indian +91 numbers |
+| Files | Photos and voice messages on an EBS-backed Docker volume mounted at `/app/storage` |
+| Secrets | A `.env` file on the server only (not in git, mode 600) |
 
-Use `/health/live` for the platform health check. A check that depends on the database (`/health/ready`) would make the platform restart a healthy app during a database outage, which does not fix the database. Create the first super admin by running `python -m scripts.bootstrap_super_admin` locally with `DATABASE_URL` pointed at the hosted database.
+`docker-compose.prod.yml` defines four services: `caddy`, `redis`, `migrate` (runs `alembic upgrade head` once and exits) and `api` (starts only after migrations finish and Redis is healthy; limited to 1 CPU and 768 MB).
 
-A real production setup needs the items under [Roadmap](#roadmap): Redis for shared rate limits, object storage for photos and voice messages, backups and `APP_ENV=production`.
+Server `.env` (never commit; generate secrets with `openssl rand -hex 32`):
+
+| Variable | Value in production |
+|---|---|
+| `APP_ENV` | `production` |
+| `DATABASE_URL` | `postgresql+psycopg://USER:PASSWORD@<rds-endpoint>:5432/resqgrid?sslmode=require` |
+| `RATE_LIMIT_STORAGE_URI` | `redis://redis:6379/0` |
+| `OTP_PROVIDER`, `FAST2SMS_API_KEY` | `fast2sms` and the provider key |
+| `JWT_SECRET_KEY`, `OTP_HMAC_SECRET` | Two different random values, 32+ characters |
+| `METRICS_ENABLED` | `false` (or enabled with a `METRICS_TOKEN`) |
+| `INCIDENT_PHOTO_MAX_DISTANCE_METERS` | `500` |
+| `LOG_FORMAT` | `json` |
+
+Deploy or update:
+
+```bash
+git pull
+docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f docker-compose.prod.yml logs -f api
+```
+
+Create the first super admin once, on the server:
+
+```bash
+docker compose -f docker-compose.prod.yml run --rm -e PYTHONPATH=/app api python scripts/bootstrap_super_admin.py
+```
+
+Frontend side: the Vercel project keeps `vercel.json` with a rewrite of `/api/:path*` to `https://resqgrid.duckdns.org/api/:path*` and sets `VITE_MAX_PHOTO_DISTANCE_M=500` to match the backend. The browser therefore sees one origin and no CORS setup is needed.
+
+## Deployment notes
+
+- Use `/health/live` for platform liveness checks and `/health/ready` for readiness. A check that depends on the database would make a platform restart a healthy app during a database outage, which does not fix the database.
+- The earlier demo on Render's free tier (console OTP, in-memory rate limits, disk lost on restart) has been replaced by the AWS deployment above. The repository still works on Render-style hosts with a Python build, but that is no longer the supported path.
+- Startup validation refuses a production configuration that would be unsafe (console OTP, in-memory rate limits, missing metrics token while metrics are on).
 
 ## Development workflow
 
@@ -545,15 +606,16 @@ A real production setup needs the items under [Roadmap](#roadmap): Redis for sha
 ## Known limitations
 
 - **Photo location is client-supplied.** The in-app camera stamps and records the phone's GPS reading, and the server checks it, but a fake-location app or a direct API call can still forge it. Strong protection needs a native app with device attestation (for example Play Integrity).
-- **Photos and voice messages are stored on local disk.** Use object storage before running more than one instance. On the Render free tier they are lost on every restart.
+- **Photos and voice messages are stored on one server's disk.** They sit on an EBS volume on the single EC2 instance, so they survive restarts but there is only one copy and only one instance can serve them. Object storage (S3) is the planned fix.
 - **Reports saved offline do not include photos.** Photos are added after the report reaches the server, so an offline report stays a draft until then.
 - **Speech-to-text uses the browser.** In Chrome the dictated audio is processed by Google's speech service, and it is not available in every browser.
 - **No audit log yet.** Admin access to reporter phone numbers is not recorded.
 - **A lost refresh response looks like token reuse.** If the server rotates a token but the client never receives the reply, the retry revokes the session family and the user must sign in again.
 - **Naive timestamps** (no timezone) in `incident_datetime` are accepted but cannot be checked against the clock.
-- **No request body size limit in the app.** Set one at the reverse proxy.
+- **No request body size limit in the app.** Caddy limits request bodies to 70 MB in the deployment; any other proxy must set its own limit.
 - **No security headers or CORS configuration yet.** The web frontend avoids CORS in development by forwarding `/api`, but an app served from another origin will need it.
-- **The demo is not production.** It uses the console OTP provider and in-memory rate limiting, and there is no staging environment or backup plan. The API has a Dockerfile, but the Render demo does not use it.
+- **Single-instance deployment.** One EC2 instance runs the API, Redis and Caddy, so there is no failover; there is no staging environment. The database has automated RDS backups, but the photo volume does not have its own backup schedule.
+- **Official feeds depend on external websites.** The NDMA SACHET feed and the Traffic Police PDF are read from their public pages; if their format changes the parsers need updating, and the API shows the last stored data meanwhile.
 - **Metrics are per process.** With several Uvicorn workers each would report its own numbers. Prometheus multiprocess mode would be needed.
 - **Alerts are only a first version.** There is no Alertmanager, so nothing is delivered to a phone or inbox, and rules are evaluated only while Prometheus is running (currently on a developer machine). The first 5xx on a brand-new route/status series is not counted by the rate-based alerts, because Prometheus cannot see a counter go from 0 to 1 on a series it has just created.
 - **No log search.** Logs are structured but only viewed through the hosting platform or a terminal.
@@ -564,13 +626,12 @@ A real production setup needs the items under [Roadmap](#roadmap): Redis for sha
 1. Load testing and capacity planning (in progress): the seeding script, Locust scenarios, a resource-limited container, a Round 0 baseline and list indexes are done. Round 2 adds a limit on concurrent requests (see [Database and migrations](#database-and-migrations)). Next: re-measure the collapse, then workers and caching, one change per round.
 2. Append-only audit log for logins, account changes, status changes and admin data access.
 3. Object storage for photos and voice messages with authorized, short-lived download links.
-4. Redis-backed rate limiting, so the app can run with `APP_ENV=production`. The Fast2SMS provider is done.
-5. Staging environment and production deployment of the API image (the Dockerfile exists) with managed PostgreSQL, backups and runbooks.
-6. Security headers and CORS.
-7. Android app that wraps the web frontend (CORS, an absolute API address, secure token storage).
-8. An urgent report path for incidents without photos, marked as unverified.
-9. DSS integration using a transactional outbox with retries and signed payloads.
-10. Alertmanager with a notification channel, log search (Loki or an ELK stack) and error tracking (Sentry).
+4. A staging environment, backup of the photo volume and written runbooks. (Redis-backed rate limiting, Fast2SMS and the AWS production deployment are done.)
+5. Security headers and CORS.
+6. Android app that wraps the web frontend (CORS, an absolute API address, secure token storage).
+7. An urgent report path for incidents without photos, marked as unverified.
+8. DSS integration using a transactional outbox with retries and signed payloads.
+9. Alertmanager with a notification channel, log search (Loki or an ELK stack) and error tracking (Sentry).
 
 ## Change log
 
@@ -578,6 +639,9 @@ Newest first. Add a line for every merged feature or fix.
 
 | Date | Change |
 |---|---|
+| 2026-12 | AWS production deployment: EC2 with Docker Compose, RDS PostgreSQL, Redis rate limits, Caddy HTTPS; frontend on Vercel (`docker-compose.prod.yml`, `Caddyfile`) |
+| 2026-12 | J&K Traffic Police road advisory and traffic control unit contacts (migration `f1b8d4e62a97`) |
+| 2026-12 | NDMA SACHET alerts for J&K districts (migration `e5a7c3d91b28`) and the official alerts summary for officials |
 | 2026-12 | Camera-verified photos: capture position, accuracy and time sent with each photo and checked by the server; gallery uploads off by default (migration `d8f2b6a3c914`) |
 | 2026-12 | Retry-safe report creation with an `Idempotency-Key` header (migration `c4e8a1b9d2f7`) |
 | 2026-12 | Voice messages on incidents: upload, list and playback (migration `b7c3d9f1a246`) |
@@ -613,7 +677,7 @@ When a pull request changes behavior, update these sections in the same pull req
 - **Rate limiting**: new or changed limits.
 - **Database and migrations**: new tables or migration steps others must run.
 - **Observability**: new metrics, dashboard panels, alert rules or log fields.
-- **Deployment**: changes to hosting settings or environment variables.
+- **Production deployment (AWS)**: changes to hosting, the Compose file, the Caddyfile or environment variables.
 - **Known limitations** and **Roadmap**: remove what you finished, add what you learned.
 - **Change log**: one line for the change.
 
